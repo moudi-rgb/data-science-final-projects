@@ -1,0 +1,207 @@
+---
+title: "COVID-19 Trends: Cases and Deaths Across Countries"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Research question
+
+How did reported COVID-19 cases change over time in the countries with the most confirmed cases, and how strongly were cumulative confirmed cases associated with cumulative deaths across countries?
+
+# Data source
+
+This report uses the Johns Hopkins University Center for Systems Science and Engineering (JHU CSSE) global time-series files for confirmed cases and deaths. The files are available in the [JHU CSSE COVID-19 GitHub repository](https://github.com/CSSEGISandData/COVID-19). The repository is archived, so these data are historical and are not a live measure of current COVID-19 activity.
+
+# Import and tidy the data
+
+The code downloads both source files directly from GitHub. It then combines records for the same country, including countries whose data were reported separately by province or state, and reshapes the confirmed-case data into a country-by-date table.
+
+```{r import-data}
+confirmed_url <- paste0(
+  "https://raw.githubusercontent.com/CSSEGISandData/COVID-19/master/",
+  "csse_covid_19_data/csse_covid_19_time_series/",
+  "time_series_covid19_confirmed_global.csv"
+)
+
+deaths_url <- paste0(
+  "https://raw.githubusercontent.com/CSSEGISandData/COVID-19/master/",
+  "csse_covid_19_data/csse_covid_19_time_series/",
+  "time_series_covid19_deaths_global.csv"
+)
+
+confirmed_raw <- read.csv(
+  confirmed_url,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+deaths_raw <- read.csv(
+  deaths_url,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+date_cols <- grep(
+  "^\\d{1,2}/\\d{1,2}/\\d{2}$",
+  names(confirmed_raw),
+  value = TRUE
+)
+
+dates <- as.Date(date_cols, format = "%m/%d/%y")
+
+confirmed_records <- data.frame(
+  country = confirmed_raw[["Country/Region"]],
+  confirmed_raw[, date_cols],
+  check.names = FALSE
+)
+
+deaths_records <- data.frame(
+  country = deaths_raw[["Country/Region"]],
+  deaths_raw[, date_cols],
+  check.names = FALSE
+)
+
+confirmed_country <- aggregate(
+  confirmed_records[, date_cols],
+  by = list(country = confirmed_records$country),
+  FUN = sum,
+  na.rm = TRUE
+)
+
+deaths_country <- aggregate(
+  deaths_records[, date_cols],
+  by = list(country = deaths_records$country),
+  FUN = sum,
+  na.rm = TRUE
+)
+
+tidy_confirmed <- do.call(
+  rbind,
+  lapply(seq_along(date_cols), function(i) {
+    data.frame(
+      country = confirmed_country$country,
+      date = dates[i],
+      confirmed = confirmed_country[[date_cols[i]]]
+    )
+  })
+)
+
+latest_date <- max(tidy_confirmed$date, na.rm = TRUE)
+latest_column <- tail(date_cols, 1)
+
+cat("Number of countries:", length(unique(tidy_confirmed$country)), "\n")
+cat("First date:", min(tidy_confirmed$date), "\n")
+cat("Last date:", latest_date, "\n")
+```
+
+# Visualization 1: trends in the five countries with the most cases
+
+The chart compares cumulative confirmed cases over time for the five countries with the highest reported totals in the final date available in the dataset. The vertical axis uses a base-10 logarithmic scale so that trends across countries are easier to compare.
+
+```{r visualization-one}
+latest_cases <- confirmed_country[[latest_column]]
+top_countries <- head(
+  confirmed_country$country[order(latest_cases, decreasing = TRUE)],
+  5
+)
+
+trend_data <- tidy_confirmed[
+  tidy_confirmed$country %in% top_countries,
+]
+
+plot(
+  range(trend_data$date),
+  range(log10(trend_data$confirmed + 1), na.rm = TRUE),
+  type = "n",
+  xlab = "Date",
+  ylab = "Log10 of cumulative confirmed cases + 1",
+  main = "Reported COVID-19 cases over time"
+)
+
+for (i in seq_along(top_countries)) {
+  country_data <- trend_data[
+    trend_data$country == top_countries[i],
+  ]
+  country_data <- country_data[order(country_data$date), ]
+
+  lines(
+    country_data$date,
+    log10(country_data$confirmed + 1),
+    col = i,
+    lwd = 2
+  )
+}
+
+legend(
+  "topleft",
+  legend = top_countries,
+  col = seq_along(top_countries),
+  lty = 1,
+  lwd = 2,
+  cex = 0.75
+)
+```
+
+The chart shows how the reported cumulative totals changed in these five countries. The lines should be interpreted as reported case counts, not as a direct measure of all infections in the population.
+
+# Visualization 2 and model: cases and deaths
+
+The next chart compares cumulative cases and deaths in the final available dataset date. The linear model uses the base-10 logarithms of both counts and includes country records with at least 1,000 confirmed cases. This threshold reduces the influence of very small counts.
+
+```{r model}
+model_data <- data.frame(
+  country = confirmed_country$country,
+  confirmed = confirmed_country[[latest_column]],
+  deaths = deaths_country[[latest_column]][
+    match(confirmed_country$country, deaths_country$country)
+  ]
+)
+
+model_data <- subset(
+  model_data,
+  confirmed >= 1000 & !is.na(deaths)
+)
+
+case_death_model <- lm(
+  log10(deaths + 1) ~ log10(confirmed + 1),
+  data = model_data
+)
+
+summary(case_death_model)
+```
+
+```{r visualization-two}
+plot(
+  log10(model_data$confirmed + 1),
+  log10(model_data$deaths + 1),
+  pch = 19,
+  col = "steelblue",
+  xlab = "Log10 of cumulative confirmed cases + 1",
+  ylab = "Log10 of cumulative deaths + 1",
+  main = "Reported cases and deaths by country"
+)
+
+abline(case_death_model, col = "red", lwd = 2)
+```
+
+The fitted model describes an association between reported cumulative cases and deaths across country-level records. It does not show that confirmed cases caused deaths, and it should not be used to compare the quality of health systems.
+
+# Limitations and possible sources of bias
+
+- Testing availability and reporting practices differed between countries and changed over time. Confirmed cases therefore do not represent all infections equally.
+- Death definitions and the completeness of death registration may also differ across countries.
+- Aggregating province or state records to country totals hides differences within each country.
+- The dataset is historical and archived. Its final date is the last date in the downloaded files, not the present day.
+- The model is descriptive. It does not adjust for population size, age, vaccination, testing, or other factors that may influence deaths.
+- Countries are not interchangeable observations; differences in population and reporting systems can affect the comparison.
+
+# Conclusion
+
+In this historical dataset, reported cumulative cases increased over time in the countries with the largest totals. The country-level model summarizes the association between reported cases and deaths, but the results are affected by differences in population, testing, and reporting. These findings describe the dataset and should not be interpreted as causal or as a current picture of the pandemic.
+
+# Reproducibility
+
+The analysis downloads the source files directly from the JHU CSSE GitHub repository and performs the aggregation, visualizations, and model in this document. Re-running the R Markdown file requires an internet connection and the R Markdown rendering packages.
