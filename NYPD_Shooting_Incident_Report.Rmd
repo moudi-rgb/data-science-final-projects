@@ -1,0 +1,123 @@
+---
+title: "Patterns in NYPD Shooting Incidents"
+author: ""
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+    theme: readable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=FALSE, fig.width=8, fig.height=5)
+pkgs <- c("readr","dplyr","ggplot2","lubridate","broom","knitr")
+missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly=TRUE)]
+if (length(missing)) stop("Install packages: ", paste(missing, collapse=", "))
+library(readr); library(dplyr); library(ggplot2); library(lubridate); library(broom); library(knitr)
+```
+
+# Project question
+
+This report examines how recorded shooting incidents vary across New York City boroughs and over time. It also asks whether the dataset's statistical murder flag is associated with borough, hour of occurrence, and weekend timing. These are descriptive and predictive questions; this analysis does not estimate causes of violence or the risk faced by residents.
+
+# Data and reproducibility
+
+The analysis uses the NYPD Shooting Incident Data (Historic) dataset. The code first tries the historic NYC Open Data CSV endpoint. If it is unavailable, save the course-provided CSV in the working directory as NYPD_Shooting_Incident.csv. Dataset documentation: [NYC Open Data](https://data.cityofnewyork.us/Public-Safety/NYPD-Shooting-Incident-Data-Historic-/833y-fsy8).
+
+```{r import}
+url <- "https://data.cityofnewyork.us/api/views/833y-fsy8/rows.csv?accessType=DOWNLOAD"
+shootings <- tryCatch(read_csv(url, show_col_types=FALSE), error=function(e) {
+  message("Using local course CSV")
+  read_csv("NYPD_Shooting_Incident.csv", show_col_types=FALSE)
+})
+needed <- c("INCIDENT_KEY","OCCUR_DATE","OCCUR_TIME","BORO","STATISTICAL_MURDER_FLAG")
+absent <- setdiff(needed, names(shootings))
+if (length(absent)) stop("Missing required columns: ", paste(absent, collapse=", "))
+incidents <- shootings %>% distinct(INCIDENT_KEY, .keep_all=TRUE) %>% mutate(
+  date=suppressWarnings(mdy(as.character(OCCUR_DATE))),
+  hour=suppressWarnings(as.integer(substr(as.character(OCCUR_TIME),1,2))),
+  borough=factor(BORO),
+  murder_flag=case_when(
+    tolower(as.character(STATISTICAL_MURDER_FLAG)) %in% c("true","t","1","yes") ~ 1L,
+    tolower(as.character(STATISTICAL_MURDER_FLAG)) %in% c("false","f","0","no") ~ 0L,
+    TRUE ~ NA_integer_),
+  year=year(date),
+  weekend=if_else(wday(date,week_start=1)>=6,"Weekend","Weekday")
+)
+overview <- tibble(Measure=c("Source rows","Unique incidents","Missing borough","Missing outcome flag"),
+                   Result=c(nrow(shootings),nrow(incidents),sum(is.na(incidents$borough)),
+                            sum(is.na(incidents$murder_flag))))
+kable(overview,caption="Dataset checks after import and deduplication")
+```
+
+The incident key is used to retain one record per incident. Incomplete records remain in descriptive counts where possible. Model observations missing a required field are excluded; the model sample size is reported below.
+
+# Exploratory analysis
+
+## Recorded incidents by year
+
+Partial years at either end of the dataset may not be comparable with full years. Counts can also reflect changes in reporting, coverage, or definitions.
+
+```{r year-plot}
+year_counts <- incidents %>% filter(!is.na(year)) %>% count(year)
+ggplot(year_counts,aes(year,n)) + geom_line(color="#1f5a85") + geom_point(color="#1f5a85") +
+  labs(title="Recorded NYPD Shooting Incidents by Year",x="Year",y="Number of incidents",
+       caption="Counts are not population-adjusted rates.") + theme_minimal()
+```
+
+## Recorded incidents by borough
+
+Boroughs differ in population and size, so raw counts are not individual risk or comparative rates.
+
+```{r borough-plot}
+borough_counts <- incidents %>% filter(!is.na(borough)) %>% count(borough,sort=TRUE)
+ggplot(borough_counts,aes(reorder(borough,n),n)) + geom_col(fill="#3b7a57") + coord_flip() +
+  labs(title="Recorded Shooting Incidents by Borough",x="Borough",y="Number of incidents") + theme_minimal()
+kable(borough_counts,col.names=c("Borough","Recorded incidents"),caption="Counts by borough")
+```
+
+# Statistical model
+
+A logistic regression explores whether the dataset's statistical murder flag is associated with borough, hour, and weekend timing. Coefficients describe associations among recorded incidents; they are not causal effects or estimates of an individual's risk.
+
+```{r model}
+model_data <- incidents %>% filter(!is.na(murder_flag),!is.na(borough),!is.na(hour),
+                                   hour>=0,hour<=23,!is.na(weekend)) %>%
+  mutate(weekend=factor(weekend,levels=c("Weekday","Weekend")))
+if (nrow(model_data)==0 || dplyr::n_distinct(model_data$murder_flag)<2)
+  stop("Complete cases do not support fitting the logistic model.")
+fit <- glm(murder_flag ~ borough + hour + weekend,data=model_data,family=binomial())
+metrics <- tibble(complete_cases=nrow(model_data),
+                  flagged_incidents=sum(model_data$murder_flag==1),
+                  flagged_proportion=round(mean(model_data$murder_flag==1),3),
+                  AIC=round(AIC(fit),1))
+kable(metrics,caption="Model sample and fit summary")
+or_table <- tidy(fit,conf.int=TRUE,exponentiate=TRUE) %>%
+  mutate(across(c(estimate,conf.low,conf.high,p.value),~signif(.x,3))) %>%
+  rename(Odds_Ratio=estimate,CI_lower=conf.low,CI_upper=conf.high,p_value=p.value)
+kable(or_table,caption="Logistic regression odds ratios and 95% confidence intervals")
+```
+
+An odds ratio above 1 means higher modeled odds relative to the reference category, or per one-hour increase, conditional on the other predictors. Statistical significance does not establish practical importance or causation. The model should not guide enforcement or decisions about individuals or neighborhoods.
+
+# Bias and limitations
+
+1. **Coverage:** the data include incidents known to and recorded by NYPD, not every shooting.
+2. **Missing data:** incomplete fields reduce the model sample, which may differ from all incidents.
+3. **Unequal exposure:** borough counts are not adjusted for population or time spent in an area.
+4. **Outcome definition:** the statistical murder flag is an administrative classification, not a complete measure of victim harm.
+5. **Model limits:** important factors are omitted; this analysis is exploratory and cannot establish causality.
+6. **Social bias:** policing, reporting, and classification may vary across places and populations. A model can reproduce these differences, so it should not target people or communities.
+
+# Conclusion
+
+The visualizations describe recorded incident counts over time and across boroughs. The logistic regression explores how borough and timing relate to the statistical murder flag. Interpret results as descriptions of this dataset and its recording process. Further work should validate data definitions, assess missingness, use population- or exposure-adjusted rates when appropriate, and involve domain experts before policy conclusions.
+
+# Reproducibility
+
+Install the packages listed in the setup chunk and knit this file to HTML. If the online endpoint is unavailable, put the course CSV beside this file with the filename specified above. The report prints the imported sample size, cleaning checks, two visualizations, and model output when knitted.
+
+```{r session-info}
+sessionInfo()
+```
